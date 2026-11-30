@@ -4527,3 +4527,45 @@ async def test_logs_stay_untouched_without_auto_mounting(
 
 def test_auto_mounting_cli_value_is_a_boolean():
     assert parse_kwargs(["auto_mounting=true"]) == {"auto_mounting": True}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "plain",
+        "$HOME",
+        "${HOME}",
+        "`echo hi`",
+        "$(echo hi)",
+        "a\nb",
+        'say "hi"',
+        "it's",
+        "back\\slash",
+        "```python\nprint(1)\n```",
+        "trailing\\",
+        "\\$HOME",
+    ],
+)
+def test_injected_env_values_survive_the_sourced_env_file(
+    tmp_path: Path, value: str
+):
+    # Apptainer writes `export X="<value>"` (escaping double quotes itself)
+    # into /.inject-apptainer-env.sh and sources it in the container.
+    escaped = harbor_singularity._escape_injected_env(value)
+    script = tmp_path / "inject.sh"
+    script.write_text('export X="' + escaped.replace('"', '\\"') + '"\n')
+    out = subprocess.run(
+        ["sh", "-c", f'. {script}; printf %s "$X"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout == value
+
+
+def test_runtime_environment_escapes_injected_values(tmp_path: Path):
+    environment = _environment(tmp_path)
+    runtime_env = environment._runtime_environment({"PROMPT": "```\n`x` $Y"})
+    assert {
+        v for k, v in runtime_env.items() if k.endswith("ENV_PROMPT")
+    } == {"\\`\\`\\`\n\\`x\\` \\$Y"}

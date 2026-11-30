@@ -1327,6 +1327,20 @@ async def docker_compose_to_singularity_compose(
     return instance_names
 
 
+def _escape_injected_env(value: str) -> str:
+    """Escape a value for the runtime's environment injection.
+
+    Apptainer (1.5) writes each ``APPTAINERENV_*`` value into
+    ``/.inject-apptainer-env.sh`` inside double quotes and sources that file in
+    the container, so the shell evaluates it: ```cmd``` and ``$(cmd)`` run,
+    ``$VAR`` expands, and an unbalanced backtick (any ```` ``` ```` code fence)
+    makes the whole file fail, dropping every variable after it. The runtime
+    escapes double quotes itself; escaping backslash, ``$`` and backtick makes
+    the value arrive byte-exact.
+    """
+    return value.replace("\\", "\\\\").replace("$", "\\$").replace("`", "\\`")
+
+
 class DockerfileSingularityEnvironment(BaseEnvironment):
     """Run Dockerfile and supported Compose tasks with Singularity or Apptainer."""
 
@@ -4003,7 +4017,7 @@ class DockerfileSingularityEnvironment(BaseEnvironment):
                 raise ValueError(f"Invalid environment variable: {key!r}")
             # ``_exec_shell_command`` exports HOME, which the runtime rejects.
             if key != "HOME":
-                runtime_env[f"{prefix}{key}"] = value
+                runtime_env[f"{prefix}{key}"] = _escape_injected_env(value)
         return runtime_env
 
     async def _cleanup_exec_process(
