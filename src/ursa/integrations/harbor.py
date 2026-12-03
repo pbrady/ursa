@@ -11,6 +11,7 @@ import asyncio
 import base64
 import fnmatch
 import hashlib
+import http.client
 import importlib.metadata
 import json
 import platform
@@ -18,10 +19,13 @@ import re
 import secrets
 import shlex
 import shutil
+import ssl
 import subprocess
 import sysconfig
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
@@ -152,6 +156,10 @@ class UrsaHarborAgent(BaseInstalledAgent):
     URSA_RUNNER = "/installed-agent/bin/ursa-harbor-runner"
     _INSTALL_ROOT = "/installed-agent"
     _UV_VERSION = "0.12.21"
+    # Each trial downloads uv; one dropped connection (e.g. a TLS EOF) must not
+    # fail the trial. Attempts, and the first backoff in seconds (doubling).
+    _UV_DOWNLOAD_ATTEMPTS = 5
+    _UV_DOWNLOAD_BACKOFF_SEC = 2.0
     ENV_AUTH_PROVIDERS = frozenset({
         "amazon-bedrock",
         "sagemaker",
@@ -842,6 +850,36 @@ class UrsaHarborAgent(BaseInstalledAgent):
             return None
 
     @classmethod
+    def _download_with_retry(cls, url: str, consume: Any) -> Any:
+        """Open ``url`` and return ``consume(response)``, retrying transient
+        failures (connection, TLS and timeout errors, truncated bodies, HTTP 429
+        and 5xx) with exponential backoff. Other HTTP errors raise at once."""
+        attempts = max(1, cls._UV_DOWNLOAD_ATTEMPTS)
+        for attempt in range(1, attempts + 1):
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "ursa-harbor"}
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    return consume(response)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 and exc.code < 500:
+                    raise
+                failure: Exception = exc
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                ssl.SSLError,
+                ConnectionError,
+                TimeoutError,
+            ) as exc:
+                failure = exc
+            if attempt == attempts:
+                raise failure
+            time.sleep(cls._UV_DOWNLOAD_BACKOFF_SEC * 2 ** (attempt - 1))
+        raise AssertionError("unreachable")
+
+    @classmethod
     def _stage_uv_binary(cls, machine: str, destination: Path) -> None:
         """Download and verify a portable uv binary for the architecture."""
         match machine.strip().lower():
@@ -858,11 +896,10 @@ class UrsaHarborAgent(BaseInstalledAgent):
             "https://releases.astral.sh/github/uv/releases/download/"
             f"{cls._UV_VERSION}/{archive_name}"
         )
-        checksum_request = urllib.request.Request(
-            f"{url}.sha256", headers={"User-Agent": "ursa-harbor"}
+        checksum_fields = cls._download_with_retry(
+            f"{url}.sha256",
+            lambda response: response.read(1024).decode("ascii").split(),
         )
-        with urllib.request.urlopen(checksum_request, timeout=120) as response:
-            checksum_fields = response.read(1024).decode("ascii").split()
         if (
             len(checksum_fields) != 2
             or checksum_fields[1] != archive_name
@@ -872,17 +909,17 @@ class UrsaHarborAgent(BaseInstalledAgent):
         expected_sha256 = checksum_fields[0]
         with tempfile.TemporaryDirectory(prefix="ursa-harbor-uv-") as temp_dir:
             archive = Path(temp_dir) / archive_name
-            digest = hashlib.sha256()
-            archive_request = urllib.request.Request(
-                url, headers={"User-Agent": "ursa-harbor"}
-            )
-            with urllib.request.urlopen(
-                archive_request, timeout=120
-            ) as response:
+
+            def save(response: Any) -> Any:
+                # A retry starts over: a fresh digest and a truncated file.
+                digest = hashlib.sha256()
                 with archive.open("wb") as output:
                     while chunk := response.read(1024 * 1024):
                         digest.update(chunk)
                         output.write(chunk)
+                return digest
+
+            digest = cls._download_with_retry(url, save)
             if digest.hexdigest() != expected_sha256:
                 raise RuntimeError(
                     "downloaded uv archive failed SHA-256 validation"
