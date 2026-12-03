@@ -75,12 +75,45 @@ async def _attach_mcp_tools(agent: Any, mcp_servers: dict[str, Any]) -> None:
     await agent.add_mcp_tools(start_mcp_client(mcp_servers))
 
 
-async def _close_checkpoint(checkpointer: Any) -> None:
-    """Flush and close the artifact-backed SQLite checkpoint database."""
+# LangGraph's saver adds a checkpoint, the whole graph state, after every step,
+# so a long trial's database holds hundreds of copies of its history (images
+# included). BaseAgent prunes only checkpointers it creates itself, and this
+# runner passes its own, so prune here: handoff resumes from each thread's
+# latest checkpoint only.
+async def _prune_checkpoints(checkpointer: Any) -> None:
+    """Keep only the latest checkpoint per namespace of every thread
+    (ursa.util.checkpoint_retention: pending writes of the kept checkpoints
+    stay, DeltaChannel threads are skipped, the file is vacuumed)."""
+    from ursa.util.checkpoint_retention import aprune_sqlite_checkpoints
+
+    await checkpointer.setup()
+    cursor = await checkpointer.conn.execute(
+        "SELECT DISTINCT thread_id FROM checkpoints"
+    )
+    try:
+        threads = [row[0] for row in await cursor.fetchall()]
+    finally:
+        await cursor.close()
+    for thread_id in threads:
+        await aprune_sqlite_checkpoints(
+            checkpointer, thread_id, threshold_bytes=0
+        )
+
+
+async def _close_checkpoint(checkpointer: Any, *, prune: bool = True) -> None:
+    """Flush and close the artifact-backed SQLite checkpoint database.
+
+    With ``prune``, earlier checkpoints are dropped first (best effort: a failure
+    leaves the full history in place)."""
     connection = checkpointer.conn
     failure: BaseException | None = None
     try:
         await connection.commit()
+        if prune:
+            try:
+                await _prune_checkpoints(checkpointer)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
         await connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except BaseException as exc:
         failure = exc
@@ -200,7 +233,9 @@ async def _run(config: dict[str, Any]) -> None:
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
         try:
-            await _close_checkpoint(checkpointer)
+            await _close_checkpoint(
+                checkpointer, prune=not config.get("keep_checkpoint_history")
+            )
         except Exception:
             if failure is None:
                 raise

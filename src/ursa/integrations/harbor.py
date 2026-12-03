@@ -131,6 +131,11 @@ class UrsaHarborAgent(BaseInstalledAgent):
             comma-separated string. The ``harbor`` extra is always installed.
         extra_packages: Additional Python packages to install. Pass one requirement
             string or a sequence of requirement strings.
+        keep_checkpoint_history: Keep every step's checkpoint in
+            ``agent/db/checkpointer.db``. By default only each thread's latest
+            checkpoint is kept when the trial ends, which is all handoff needs;
+            the history repeats the whole state after every step and reaches
+            GBs on long trials.
     """
 
     # URSA writes the endpoint into its own provider config, so Harbor only
@@ -162,10 +167,14 @@ class UrsaHarborAgent(BaseInstalledAgent):
         ursa_install_spec: str | Path | None = None,
         ursa_extras: str | Sequence[str] | None = None,
         extra_packages: str | Sequence[str] | None = None,
+        keep_checkpoint_history: bool | str = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.agent_import_path = agent_import_path
+        self.keep_checkpoint_history = self._parse_bool(
+            keep_checkpoint_history, "keep_checkpoint_history"
+        )
         self.config_file = Path(config_file).expanduser().resolve()
         self.config_only = self._parse_bool(config_only, "config_only")
         install_spec = (
@@ -1025,6 +1034,7 @@ class UrsaHarborAgent(BaseInstalledAgent):
             "workspace": self._workspace,
             "log_dir": str(self.environment_logs_dir),
             "use_web": use_web,
+            "keep_checkpoint_history": self.keep_checkpoint_history,
         }
         encoded = base64.urlsafe_b64encode(
             json.dumps(payload).encode()

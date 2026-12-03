@@ -867,3 +867,58 @@ async def test_runner_plan_execute_uses_async_agents_and_separate_threads(
     assert (tmp_path / "agent/ursa_result.out").read_text() == "completed 3"
     with pytest.raises(ValueError, match="no active connection"):
         await created[0][1]["checkpointer"].conn.execute("SELECT 1")
+
+
+async def test_close_checkpoint_keeps_only_each_threads_latest(tmp_path: Path):
+    from langgraph.checkpoint.base import create_checkpoint
+
+    from ursa.integrations.harbor_runner import _close_checkpoint
+    from ursa.util import Checkpointer
+
+    async def fill(directory: Path) -> Path:
+        saver = await Checkpointer.async_from_workspace(directory)
+        for thread in ("planner", "executor"):
+            config = {
+                "configurable": {"thread_id": thread, "checkpoint_ns": ""}
+            }
+            checkpoint = empty_checkpoint()
+            for step in range(4):
+                checkpoint = create_checkpoint(checkpoint, None, step)
+                checkpoint["channel_values"] = {
+                    "history": "z" * 20_000,
+                    "step": step,
+                }
+                config = await saver.aput(
+                    config, checkpoint, {"step": step}, {}
+                )
+                await saver.aput_writes(
+                    config, [("history", step)], f"task-{step}"
+                )
+        return directory / "db" / "checkpointer.db", saver
+
+    pruned_db, saver = await fill(tmp_path / "pruned")
+    await _close_checkpoint(saver)
+    full_db, saver = await fill(tmp_path / "full")
+    await _close_checkpoint(saver, prune=False)
+
+    def rows(db: Path) -> tuple[int, int]:
+        with sqlite3.connect(db) as conn:
+            return (
+                conn.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0],
+                conn.execute("SELECT COUNT(*) FROM writes").fetchone()[0],
+            )
+
+    assert rows(full_db) == (8, 8)
+    assert rows(pruned_db) == (2, 2)
+    assert pruned_db.stat().st_size < full_db.stat().st_size / 2
+
+    saver = await Checkpointer.async_from_workspace(tmp_path / "pruned")
+    try:
+        for thread in ("planner", "executor"):
+            got = await saver.aget_tuple({
+                "configurable": {"thread_id": thread}
+            })
+            assert got.checkpoint["channel_values"]["step"] == 3
+            assert [w[2] for w in got.pending_writes] == [3]
+    finally:
+        await saver.conn.close()

@@ -2,16 +2,67 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import fields, is_dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
 
 from langchain_core.callbacks import AsyncCallbackHandler
+
+# Payload fields whose large values are written once and referenced after that.
+# A callback payload carries the whole conversation so far, images included, and
+# nested chains each log it again, so without this a long, image-heavy run writes
+# GBs of copies (one plan-execute trial: 1.8 GB, 39 MB deduplicated).
+BLOB_FIELDS = ("input", "output", "error", "data")
+BLOB_MIN_CHARS = 1024
+BLOB_REF = "$blob"
+
+
+def _blob_id(encoded: str) -> str:
+    return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()[
+        :32
+    ]
+
+
+def _resolve(value: Any, blobs: dict[str, Any]) -> Any:
+    if isinstance(value, dict):
+        if len(value) == 1 and BLOB_REF in value and value[BLOB_REF] in blobs:
+            return _resolve(blobs[value[BLOB_REF]], blobs)
+        return {key: _resolve(item, blobs) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve(item, blobs) for item in value]
+    return value
+
+
+def read_jsonl(
+    path: str | Path, *, resolve: bool = True
+) -> Iterator[dict[str, Any]]:
+    """Yield the records of a ``JSONLLogEventHandler`` log.
+
+    Blob definitions (``{"type": "blob", "event": "define", "id", "value"}``) are
+    consumed, not yielded; with ``resolve`` every ``{"$blob": id}`` reference in a
+    record is replaced by the value it names, so records read back as written.
+    Undecodable lines are skipped.
+    """
+    blobs: dict[str, Any] = {}
+    with Path(path).open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if (record.get("type"), record.get("event")) == ("blob", "define"):
+                blobs[str(record.get("id"))] = record.get("value")
+                continue
+            yield _resolve(record, blobs) if resolve else record
 
 
 def _safe_repr(value: Any) -> str:
@@ -284,10 +335,44 @@ def _record_name(serialized: Any, default: str) -> str:
 class JSONLLogEventHandler(AsyncCallbackHandler):
     """Write LangChain lifecycle events as one JSON object per line."""
 
-    def __init__(self, stream: TextIO) -> None:
+    def __init__(self, stream: TextIO, *, dedupe: bool = True) -> None:
+        """Args:
+        stream: Text stream the records are appended to.
+        dedupe: Write each string, object or list of at least ``BLOB_MIN_CHARS``
+            in a payload field once, as a ``blob`` record, and refer to it with
+            ``{"$blob": id}`` after that (``read_jsonl`` restores them). The
+            top-level fields (type, event, name, metadata, usage, ...) are
+            always written in full.
+        """
         super().__init__()
         self.stream = stream
+        self.dedupe = dedupe
         self._names: dict[tuple[str, str], str] = {}
+        self._blobs: set[str] = set()
+
+    def _intern(self, value: Any) -> Any:
+        """Replace large subtrees of a JSON-safe value by blob references,
+        innermost first, writing each blob's definition the first time."""
+        if isinstance(value, dict):
+            value = {key: self._intern(item) for key, item in value.items()}
+        elif isinstance(value, list):
+            value = [self._intern(item) for item in value]
+        elif not isinstance(value, str) or len(value) < BLOB_MIN_CHARS:
+            return value
+        encoded = json.dumps(value, ensure_ascii=False)
+        if len(encoded) < BLOB_MIN_CHARS:
+            return value
+        blob_id = _blob_id(encoded)
+        if blob_id not in self._blobs:
+            self._blobs.add(blob_id)
+            self.stream.write(
+                '{"type": "blob", "event": "define", "id": "'
+                + blob_id
+                + '", "value": '
+                + encoded
+                + "}\n"
+            )
+        return {BLOB_REF: blob_id}
 
     def _write(
         self,
@@ -316,7 +401,12 @@ class JSONLLogEventHandler(AsyncCallbackHandler):
             record["name"] = name
         record.update(fields)
 
-        line = json.dumps(_json_safe(record), ensure_ascii=False) + "\n"
+        record = _json_safe(record)
+        if self.dedupe:
+            for key in BLOB_FIELDS:
+                if key in record:
+                    record[key] = self._intern(record[key])
+        line = json.dumps(record, ensure_ascii=False) + "\n"
         self.stream.write(line)
         self.stream.flush()
 

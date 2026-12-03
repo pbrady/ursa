@@ -275,3 +275,61 @@ async def test_real_callbacks_record_chain_chat_and_tool_errors(tmp_path):
         assert error["run_id"] == start["run_id"]
         assert error["name"] == start["name"]
         assert error["error"]["error_type"] == "RuntimeError"
+
+
+async def test_large_payload_values_are_written_once_and_read_back_whole(
+    tmp_path: Path,
+):
+    from ursa.observability.jsonl_logger import (
+        BLOB_MIN_CHARS,
+        BLOB_REF,
+        read_jsonl,
+    )
+
+    image = "data:image/png;base64," + "A" * 50_000
+    history = [
+        {"role": "user", "content": [{"type": "image_url", "url": image}]},
+        {"role": "assistant", "content": "x" * (BLOB_MIN_CHARS + 10)},
+    ]
+    path = tmp_path / "ursa.jsonl"
+    with path.open("w") as stream:
+        handler = JSONLLogEventHandler(stream)
+        for step in range(5):  # every step logs the whole history again
+            await handler.on_chain_start(
+                {"name": "node"},
+                {"messages": history, "step": step},
+                run_id=f"run-{step}",
+                metadata={"ursa_agent": "ExecutionAgent"},
+            )
+    raw = _read_records(path)
+    blobs = [r for r in raw if r["type"] == "blob"]
+    starts = [r for r in raw if r["type"] == "chain"]
+    assert len(starts) == 5
+    # the image and the long message are each defined once in the file
+    assert sum(image in json.dumps(b) for b in blobs) == 1
+    assert path.stat().st_size < len(image) * 1.2
+    # small values and the top-level fields stay inline
+    assert starts[3]["input"]["step"] == 3
+    assert starts[3]["metadata"] == {"ursa_agent": "ExecutionAgent"}
+    assert BLOB_REF in json.dumps(starts[4]["input"]["messages"])
+    # read_jsonl drops the definitions and restores every reference
+    records = list(read_jsonl(path))
+    assert [r["type"] for r in records] == ["chain"] * 5
+    for step, record in enumerate(records):
+        assert record["input"] == {"messages": history, "step": step}
+
+
+async def test_dedupe_off_writes_payloads_in_full(tmp_path: Path):
+    from ursa.observability.jsonl_logger import read_jsonl
+
+    big = {"text": "y" * 5000}
+    path = tmp_path / "ursa.jsonl"
+    with path.open("w") as stream:
+        handler = JSONLLogEventHandler(stream, dedupe=False)
+        for step in range(2):
+            await handler.on_chain_start(
+                {"name": "node"}, big, run_id=f"run-{step}"
+            )
+    raw = _read_records(path)
+    assert [r["input"] for r in raw] == [big, big]
+    assert list(read_jsonl(path)) == list(read_jsonl(path, resolve=False))
